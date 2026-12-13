@@ -1,5 +1,9 @@
 # CS240 Final Project: Caveman Assembly Language w/ MARS-LE
 
+## Project Files
+1. [Demo Files](https://github.com/Quang-Tran1/CS240/tree/main/FP-Caveman/demo)
+2. [CavemanAssembly.java](https://github.com/Quang-Tran1/CS240/blob/1673bb6bda789e9d30343e44ad5b0a1d6df8cabd/FP-Caveman/mars/mips/instructions/customlangs/CavemanAssembly.java#L35)
+
 ## How to Run
 1. Open `Mars.jar` to launch MARS-LE application
 2. Then assemble with Caveman through 'Tools' > 'Language Switcher' > 'Select Language' > 'Caveman Assembly'
