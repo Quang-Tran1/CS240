@@ -5,6 +5,7 @@
     import mars.util.*;
     import mars.assembler.*;
     import mars.mips.instructions.*;
+    import mars.mips.instructions.syscalls.SyscallRandIntRange;
     import java.util.*;
 
 /**
@@ -14,6 +15,9 @@
  *   - All CAPS for keywords
  *   - Registers $t -> rock   ($t0 = rock0 ... $t9 = rock9)
  *   - Memory is the cave     (lw $t0, 0($t1)  ->  GRAB rock0 FROM cave(rock1 + 0))
+ *
+ * More rocks for bigger programs: boulder0-7 = $s0-$s7, pebble0-3 = $a0-$a3,
+ * meat0-1 = $v0-$v1, PILE = $sp, NOTHING = $zero, HOME = $ra.
  *
  * HOW IT FITS INTO MARS
  * MARS only knows registers that start with '$' and wants every line to start with the
@@ -51,11 +55,26 @@ public class CavemanAssembly extends CustomAssembly{
 
     /** Every rock word the caveman knows, mapped to its MIPS register number. */
     private static final Map<String, Integer> ROCKS = new HashMap<String, Integer>();
+    /** Rocks that can start a line (be written to by BE), in Help order. */
+    private static final List<String> LINE_ROCKS = new ArrayList<String>();
     static {
         for (int i = 0; i < ROCK_REGISTERS.length; i++)
-            ROCKS.put("rock" + i, ROCK_REGISTERS[i]);
+            addRock("rock" + i, ROCK_REGISTERS[i]);     // $t0-$t9: everyday rocks
+        // Bigger programs (like Snake) need the rest of the MIPS registers too.
+        for (int i = 0; i < 8; i++)
+            addRock("boulder" + i, 16 + i);             // $s0-$s7: heavy, stay put across a HUNT
+        for (int i = 0; i < 4; i++)
+            addRock("pebble" + i, 4 + i);               // $a0-$a3: tossed to a HUNT
+        for (int i = 0; i < 2; i++)
+            addRock("meat" + i, 2 + i);                 // $v0-$v1: what a HUNT brings back
+        addRock("PILE", 29);                            // $sp: top of the rock pile (stack)
         ROCKS.put("NOTHING", ZERO_REGISTER);
         ROCKS.put("HOME", RETURN_REGISTER);
+    }
+
+    private static void addRock(String name, int register){
+        ROCKS.put(name, register);
+        LINE_ROCKS.add(name);
     }
 
     // ---------------------------------------------------------- line helpers -----------
@@ -73,8 +92,20 @@ public class CavemanAssembly extends CustomAssembly{
         Integer reg = ROCKS.get(word);
         if (reg == null)
             throw new ProcessingException(statement,
-                "UGH! \"" + word + "\" not a rock. Use rock0-rock9, NOTHING or HOME.");
+                "UGH! \"" + word + "\" not a rock. Use rock0-rock9, boulder0-boulder7, "
+                + "pebble0-pebble3, meat0-meat1, PILE, NOTHING or HOME.");
         return reg;
+    }
+
+    /** True if word i of the line is a number (not a rock or label). */
+    private static boolean isNumber(ProgramStatement statement, int i){
+        return TokenTypes.isIntegerTokenType(statement.getStrippedTokenList().get(i).getType());
+    }
+
+    /** First word of the line, which MARS matched without caring about case, must be CAPS. */
+    private static String verb(ProgramStatement statement, String[] w) throws ProcessingException{
+        expect(statement, w[0], w[0].toUpperCase());
+        return w[0];
     }
 
     /** Value held by a rock word. */
@@ -146,30 +177,50 @@ public class CavemanAssembly extends CustomAssembly{
         public void simulate(ProgramStatement statement) throws ProcessingException{
             String[] w = words(statement);
             int dest = rock(statement, w[0]);
-            if (w.length < 2)
+            if (w.length < 3)
                 throw new ProcessingException(statement, "UGH! Caveman not understand this line.");
             expect(statement, w[1], "BE");
-            int a = value(statement, w[2]);
             int result;
 
-            if (w.length == 5 && w[3].equals("AND")){
-                if (TokenTypes.isIntegerTokenType(statement.getStrippedTokenList().get(4).getType())){
-                    int imm = statement.getOperands()[0] << 16 >> 16;   // addi
-                    result = checkedAdd(statement, a, imm);
+            if (w.length == 3){
+                int v = isNumber(statement, 2) ? statement.getOperands()[0]      // li
+                                               : value(statement, w[2]);         // move
+                RegisterFile.updateRegister(dest, v);
+                return;
+            }
+            int a = value(statement, w[2]);
+
+            if (w.length == 5 && !w[3].equals("SMALLER")){
+                // rockN BE rockA <word> number-or-rock
+                boolean num = isNumber(statement, 4);
+                int b = num ? statement.getOperands()[0] : value(statement, w[4]);
+                int signed = num ? b << 16 >> 16 : b;      // addi-style number
+                int unsigned = num ? b & 0xFFFF : b;       // andi/ori/xori-style number
+                String op = w[3];
+                if (op.equals("AND")){
+                    result = checkedAdd(statement, a, signed);                      // add, addi
+                } else if (op.equals("LEFTOVER") || op.equals("SHARE")){
+                    if (signed == 0)
+                        throw new ProcessingException(statement,
+                            "UGH! Caveman cannot share rocks between NOTHING (divide by zero).",
+                            Exceptions.ARITHMETIC_OVERFLOW_EXCEPTION);
+                    // sign follows a, same as MIPS rem; quotient rounds toward 0 like div
+                    result = op.equals("LEFTOVER") ? a % signed : a / signed;      // rem, div
+                } else if (op.equals("KEEP")){
+                    result = a & unsigned;                                         // and, andi
+                } else if (op.equals("GLUE")){
+                    result = a | unsigned;                                         // or, ori
+                } else if (op.equals("FLIP")){
+                    result = a ^ unsigned;                                         // xor, xori
+                } else if (op.equals("GROW")){
+                    result = a << (b & 31);                                        // sll, sllv
+                } else if (op.equals("SHRINK")){
+                    result = a >>> (b & 31);                                       // srl, srlv
+                } else if (op.equals("HALVE")){
+                    result = a >> (b & 31);                                        // sra, srav
                 } else{
-                    result = checkedAdd(statement, a, value(statement, w[4]));   // add
+                    throw new ProcessingException(statement, AFTER_BE);
                 }
-            } else if (w.length == 5 && w[3].equals("LEFTOVER")){
-                int divisor;                                               // rem
-                if (TokenTypes.isIntegerTokenType(statement.getStrippedTokenList().get(4).getType()))
-                    divisor = statement.getOperands()[0] << 16 >> 16;
-                else
-                    divisor = value(statement, w[4]);
-                if (divisor == 0)
-                    throw new ProcessingException(statement,
-                        "UGH! Caveman cannot share rocks between NOTHING (divide by zero).",
-                        Exceptions.ARITHMETIC_OVERFLOW_EXCEPTION);
-                result = a % divisor;   // sign follows a, same as MIPS rem
             } else if (w.length == 5 && w[3].equals("SMALLER") && w[4].endsWith("?")){
                 String b = w[4].substring(0, w[4].length() - 1);           // slt, "rock2?"
                 result = (a < value(statement, b)) ? 1 : 0;
@@ -179,10 +230,76 @@ public class CavemanAssembly extends CustomAssembly{
                 expect(statement, w[4], "AWAY");
                 result = checkedSub(statement, a, value(statement, w[5])); // sub
             } else{
-                throw new ProcessingException(statement,
-                    "UGH! After BE, caveman want AND, TAKE AWAY, SMALLER or LEFTOVER.");
+                throw new ProcessingException(statement, AFTER_BE);
             }
             RegisterFile.updateRegister(dest, result);
+        }
+    };
+
+    private static final String AFTER_BE = "UGH! After BE, caveman want a number, AND, TAKE AWAY, "
+        + "SMALLER, LEFTOVER, SHARE, KEEP, GLUE, FLIP, GROW, SHRINK or HALVE.";
+
+    /**
+     * Every IF line lands here:
+     *   IF a SAME b RUN TO label          (beq)    IF a NOT SAME b ...       (bne)
+     *   IF a SMALLER b RUN TO label       (blt)    IF a NOT SMALLER b ...    (bge)
+     * b can be a rock or a number.
+     */
+    private static final SimulationCode IF_LINE = new SimulationCode(){
+        public void simulate(ProgramStatement statement) throws ProcessingException{
+            String[] w = words(statement);
+            expect(statement, w[0], "IF");
+            boolean not = w.length == 8;
+            if (w.length != 7 && !not)
+                throw new ProcessingException(statement, "UGH! Caveman not understand this line.");
+            if (not)
+                expect(statement, w[2], "NOT");
+            int i = not ? 3 : 2;                 // where SAME / SMALLER sits
+            String op = w[i];
+            if (!op.equals("SMALLER"))
+                expect(statement, op, "SAME");
+            expect(statement, w[i + 2], "RUN");
+            expect(statement, w[i + 3], "TO");
+
+            int[] operands = statement.getOperands();
+            boolean num = isNumber(statement, i + 1);
+            int a = value(statement, w[1]);
+            int b = num ? operands[0] << 16 >> 16 : value(statement, w[i + 1]);
+            int offset = num ? operands[1] : operands[0];
+            boolean yes = op.equals("SAME") ? a == b : a < b;
+            if (yes != not)
+                Globals.instructionSet.processBranch(offset);
+        }
+    };
+
+    /**
+     * Every cave line lands here:
+     *   GRAB rock0 FROM cave(rock1 + 4)   (lw)     PICK rock0 FROM cave(...)  (lb)
+     *   STASH rock0 IN cave(rock1 + 4)    (sw)     DROP rock0 IN cave(...)    (sb)
+     * The offset can be a number or a label: cave(rock1 + grid) is MIPS grid($t1).
+     */
+    private static final SimulationCode CAVE_LINE = new SimulationCode(){
+        public void simulate(ProgramStatement statement) throws ProcessingException{
+            String[] w = words(statement);
+            String verb = verb(statement, w);
+            expectLength(statement, w, 9);
+            boolean load = verb.equals("GRAB") || verb.equals("PICK");
+            expect(statement, w[2], load ? "FROM" : "IN");
+            expect(statement, w[3], "cave");
+            int address = value(statement, w[5]) + statement.getOperands()[0];
+            try{
+                if (verb.equals("GRAB"))
+                    RegisterFile.updateRegister(rock(statement, w[1]), Globals.memory.getWord(address));
+                else if (verb.equals("PICK"))
+                    RegisterFile.updateRegister(rock(statement, w[1]),
+                        Globals.memory.getByte(address) << 24 >> 24);
+                else if (verb.equals("STASH"))
+                    Globals.memory.setWord(address, value(statement, w[1]));
+                else
+                    Globals.memory.setByte(address, value(statement, w[1]) & 0xFF);
+            } catch (AddressErrorException e){
+                throw new ProcessingException(statement, e);
+            }
         }
     };
 
@@ -205,63 +322,51 @@ public class CavemanAssembly extends CustomAssembly{
 
         // ===== The spec table =========================================================
 
-        // lw $t0, 0($t1)
-        add("GRAB rock0 FROM cave(rock1 + -100)",
-            "GRAB : rock0 = word in the cave at (rock1 + offset).  MIPS lw.  Keep spaces around +",
-            BasicInstructionFormat.I_FORMAT,
-            "100011 00000 00000 ffffffffffffffff",
-            new SimulationCode(){
-                public void simulate(ProgramStatement statement) throws ProcessingException{
-                    String[] w = words(statement);
-                    expectLength(statement, w, 9);
-                    expect(statement, w[0], "GRAB");
-                    expect(statement, w[2], "FROM");
-                    expect(statement, w[3], "cave");
-                    int dest = rock(statement, w[1]);
-                    int address = value(statement, w[5]) + statement.getOperands()[0];
-                    try{
-                        RegisterFile.updateRegister(dest, Globals.memory.getWord(address));
-                    } catch (AddressErrorException e){
-                        throw new ProcessingException(statement, e);
-                    }
-                }
-            });
+        // lw / sw from the spec, plus lb / sb (PICK / DROP) for bytes. Each one takes a
+        // number offset, cave(rock1 + 4), or a label offset, cave(rock1 + grid).
+        String[][] caveLines = {
+            // verb,   word,   MIPS, opcode,   what it does
+            {"GRAB",  "FROM", "lw", "100011", "rock0 = word in the cave at"},
+            {"STASH", "IN",   "sw", "101011", "put rock0 (a word) in the cave at"},
+            {"PICK",  "FROM", "lb", "100000", "rock0 = byte in the cave at"},
+            {"DROP",  "IN",   "sb", "101000", "put the low byte of rock0 in the cave at"},
+        };
+        for (String[] c : caveLines){
+            add(c[0] + " rock0 " + c[1] + " cave(rock1 + -100)",
+                c[0] + " : " + c[4] + " (rock1 + number).  MIPS " + c[2] + ".  Keep spaces around +",
+                BasicInstructionFormat.I_FORMAT,
+                c[3] + " 00000 00000 ffffffffffffffff", CAVE_LINE);
+            add(c[0] + " rock0 " + c[1] + " cave(rock1 + label)",
+                c[0] + " : " + c[4] + " (rock1 + address of label).  MIPS " + c[2]
+                    + " rock0, label(rock1)",
+                BasicInstructionFormat.I_FORMAT,
+                c[3] + " 00001 00000 ffffffffffffffff", CAVE_LINE);
+        }
 
-        // sw $t0, 0($t1)
-        add("STASH rock0 IN cave(rock1 + -100)",
-            "STASH : put rock0 in the cave at (rock1 + offset).  MIPS sw.  Keep spaces around +",
-            BasicInstructionFormat.I_FORMAT,
-            "101011 00000 00000 ffffffffffffffff",
-            new SimulationCode(){
-                public void simulate(ProgramStatement statement) throws ProcessingException{
-                    String[] w = words(statement);
-                    expectLength(statement, w, 9);
-                    expect(statement, w[0], "STASH");
-                    expect(statement, w[2], "IN");
-                    expect(statement, w[3], "cave");
-                    int address = value(statement, w[5]) + statement.getOperands()[0];
-                    try{
-                        Globals.memory.setWord(address, value(statement, w[1]));
-                    } catch (AddressErrorException e){
-                        throw new ProcessingException(statement, e);
-                    }
-                }
-            });
-
-        // addi / add / sub / slt: lines that start with a rock. MARS needs one instruction
-        // per starting rock and per line shape, so rock0 lists every form and rock1-rock9
-        // list the three shapes. All of them share ROCK_LINE.
-        for (int n = 0; n < ROCK_REGISTERS.length; n++){
-            String r = "rock" + n;
-            String a = "rock" + ((n + 1) % 10);
-            String b = "rock" + ((n + 2) % 10);
-            String dest = bits(ROCK_REGISTERS[n], 5);
+        // Lines that start with a rock: li, addi, add, sub, slt, rem, div, and, or, xor and
+        // shifts. MARS needs one instruction per starting rock and per line shape, so rock0
+        // lists every form and the other rocks list the four shapes. All share ROCK_LINE.
+        for (int n = 0; n < LINE_ROCKS.size(); n++){
+            String r = LINE_ROCKS.get(n);
+            String a = (n == 0) ? "rock1" : "rock0";
+            String b = (n == 0) ? "rock2" : "rock1";
+            String dest = bits(ROCKS.get(r), 5);
             String who = (n == 0) ? "" : "  (" + r + " goes first; same as the rock0 lines)";
 
+            // MARS reports a bad line against the first template with the same first word,
+            // so the addi shape stays first (its "out of range" message is the useful one).
             add(r + " BE " + a + " AND -100",
                 "BE AND number : " + r + " = " + a + " + number (-32768..32767).  MIPS addi" + who,
                 BasicInstructionFormat.I_FORMAT,
                 "001000 00000 " + dest + " ffffffffffffffff", ROCK_LINE);
+            add(r + " BE 100000",
+                "BE number : " + r + " = any 32-bit number.  MIPS li" + who,
+                BasicInstructionFormat.I_FORMAT,
+                "001101 00000 " + dest + " ffffffffffffffff", ROCK_LINE);
+            add(r + " BE " + a,
+                "BE : " + r + " = copy of " + a + ".  MIPS move" + who,
+                BasicInstructionFormat.R_FORMAT,
+                "000000 00000 00000 " + dest + " 00000 100001", ROCK_LINE);
             add(r + " BE " + a + " AND " + b,
                 "BE AND : " + r + " = " + a + " + " + b + ".  MIPS add" + who,
                 BasicInstructionFormat.R_FORMAT,
@@ -292,6 +397,25 @@ public class CavemanAssembly extends CustomAssembly{
                     "BE LEFTOVER : " + r + " = " + a + " % " + b + ".  MIPS rem",
                     BasicInstructionFormat.R_FORMAT,
                     "000000 00000 00000 " + dest + " 00010 011010", ROCK_LINE);
+                // More words with the AND line shape (each also takes a rock instead of
+                // the number). Listed once so they show up in Help. Keep these example
+                // numbers at 31 or less: MARS treats 32-65535 as "unsigned 16-bit", and
+                // that would let AND accept numbers like 32768 that addi can't hold.
+                String[][] more = {
+                    {"SHARE 10",  "rock1 / 10, rounded toward 0.  MIPS div + mflo"},
+                    {"KEEP 15",   "rock1 bitwise-AND 15 (keep only some bits).  MIPS andi / and"},
+                    {"GLUE 16",   "rock1 bitwise-OR 16 (glue bits on).  MIPS ori / or"},
+                    {"FLIP 1",    "rock1 bitwise-XOR 1 (flip bits).  MIPS xori / xor"},
+                    {"GROW 4",    "rock1 shifted left 4.  MIPS sll / sllv"},
+                    {"SHRINK 4",  "rock1 shifted right 4, filling with 0.  MIPS srl / srlv"},
+                    {"HALVE 1",   "rock1 shifted right 1, keeping the sign.  MIPS sra / srav"},
+                };
+                for (int k = 0; k < more.length; k++){
+                    add(r + " BE " + a + " " + more[k][0],
+                        "BE " + more[k][0].split(" ")[0] + " : " + r + " = " + more[k][1],
+                        BasicInstructionFormat.I_FORMAT,
+                        "011111 " + bits(k, 5) + " " + dest + " ffffffffffffffff", ROCK_LINE);
+                }
             }
         }
 
@@ -312,39 +436,32 @@ public class CavemanAssembly extends CustomAssembly{
             });
 
         // beq $t1, $t2, label   and   bne $t1, $t2, label
+        // All IF lines share IF_LINE. The second rock can also be a number (MIPS pseudo
+        // forms like beq $t0, 2, label). SMALLER lines have the same shapes as SAME lines.
         add("IF rock1 SAME rock2 RUN TO label",
             "IF SAME : if rock1 == rock2, run to label.  MIPS beq",
             BasicInstructionFormat.I_BRANCH_FORMAT,
-            "000100 00000 00000 ffffffffffffffff",
-            new SimulationCode(){
-                public void simulate(ProgramStatement statement) throws ProcessingException{
-                    String[] w = words(statement);
-                    expectLength(statement, w, 7);
-                    expect(statement, w[0], "IF");
-                    expect(statement, w[2], "SAME");
-                    expect(statement, w[4], "RUN");
-                    expect(statement, w[5], "TO");
-                    if (value(statement, w[1]) == value(statement, w[3]))
-                        Globals.instructionSet.processBranch(statement.getOperands()[0]);
-                }
-            });
+            "000100 00000 00000 ffffffffffffffff", IF_LINE);
+        add("IF rock1 SAME -100 RUN TO label",
+            "IF SAME number : if rock1 == number, run to label.  MIPS beq with a number",
+            BasicInstructionFormat.I_BRANCH_FORMAT,
+            "000110 ffffffffff ssssssssssssssss", IF_LINE);
         add("IF rock1 NOT SAME rock2 RUN TO label",
             "IF NOT SAME : if rock1 != rock2, run to label.  MIPS bne",
             BasicInstructionFormat.I_BRANCH_FORMAT,
-            "000101 00000 00000 ffffffffffffffff",
-            new SimulationCode(){
-                public void simulate(ProgramStatement statement) throws ProcessingException{
-                    String[] w = words(statement);
-                    expectLength(statement, w, 8);
-                    expect(statement, w[0], "IF");
-                    expect(statement, w[2], "NOT");
-                    expect(statement, w[3], "SAME");
-                    expect(statement, w[5], "RUN");
-                    expect(statement, w[6], "TO");
-                    if (value(statement, w[1]) != value(statement, w[4]))
-                        Globals.instructionSet.processBranch(statement.getOperands()[0]);
-                }
-            });
+            "000101 00000 00000 ffffffffffffffff", IF_LINE);
+        add("IF rock1 NOT SAME -100 RUN TO label",
+            "IF NOT SAME number : if rock1 != number, run to label.  MIPS bne with a number",
+            BasicInstructionFormat.I_BRANCH_FORMAT,
+            "000111 ffffffffff ssssssssssssssss", IF_LINE);
+        add("IF rock1 SMALLER rock2 RUN TO label",
+            "IF SMALLER : if rock1 < rock2 (or a number), run to label.  MIPS blt",
+            BasicInstructionFormat.I_BRANCH_FORMAT,
+            "000001 00000 00001 ffffffffffffffff", IF_LINE);
+        add("IF rock1 NOT SMALLER rock2 RUN TO label",
+            "IF NOT SMALLER : if rock1 >= rock2 (or a number), run to label.  MIPS bge",
+            BasicInstructionFormat.I_BRANCH_FORMAT,
+            "000001 00000 00010 ffffffffffffffff", IF_LINE);
 
         // j label
         add("RUN TO label",
@@ -491,6 +608,58 @@ public class CavemanAssembly extends CustomAssembly{
                 }
             });
 
+        // sleep (syscall 32)
+        SimulationCode nap = new SimulationCode(){
+            public void simulate(ProgramStatement statement) throws ProcessingException{
+                String[] w = words(statement);
+                expectLength(statement, w, 2);
+                expect(statement, w[0], "NAP");
+                int ms = isNumber(statement, 1) ? statement.getOperands()[0] : value(statement, w[1]);
+                try{
+                    Thread.sleep(Math.max(ms, 0));
+                } catch (InterruptedException e){ }
+            }
+        };
+        add("NAP 100",
+            "NAP : caveman rests for some milliseconds (number or rock).  syscall 32",
+            BasicInstructionFormat.I_FORMAT,
+            "011011 00000 00000 ffffffffffffffff", nap);
+        add("NAP rock0",
+            "NAP : caveman rests for rock0 milliseconds.  syscall 32",
+            BasicInstructionFormat.R_FORMAT,
+            "000000 00000 00000 00000 10000 001100", nap);
+
+        // random int in [0, n) (syscall 42, random stream 0)
+        SimulationCode guess = new SimulationCode(){
+            public void simulate(ProgramStatement statement) throws ProcessingException{
+                String[] w = words(statement);
+                expectLength(statement, w, 4);
+                expect(statement, w[0], "GUESS");
+                expect(statement, w[2], "UNDER");
+                int dest = rock(statement, w[1]);
+                int bound = isNumber(statement, 3) ? statement.getOperands()[0] : value(statement, w[3]);
+                // Use MARS's own random syscall so GUESS gives the same numbers as MIPS
+                // syscall 42 with $a0 = 0. It reads $a0/$a1 and answers in $a0, so put
+                // those back afterward.
+                int keepA0 = RegisterFile.getValue(4), keepA1 = RegisterFile.getValue(5);
+                RegisterFile.updateRegister(4, 0);
+                RegisterFile.updateRegister(5, bound);
+                new SyscallRandIntRange().simulate(statement);
+                int result = RegisterFile.getValue(4);
+                RegisterFile.updateRegister(4, keepA0);
+                RegisterFile.updateRegister(5, keepA1);
+                RegisterFile.updateRegister(dest, result);
+            }
+        };
+        add("GUESS rock0 UNDER 100",
+            "GUESS UNDER : rock0 = random number from 0 up to (not including) the number or rock.  syscall 42",
+            BasicInstructionFormat.I_FORMAT,
+            "011100 00000 00000 ffffffffffffffff", guess);
+        add("GUESS rock0 UNDER rock1",
+            "GUESS UNDER : rock0 = random number from 0 up to (not including) rock1.  syscall 42",
+            BasicInstructionFormat.R_FORMAT,
+            "011100 00001 00000 0000000000000000", guess);
+
         // ===== Caveman words ==========================================================
         // MARS only lets a word through the assembler if it is an instruction name, so
         // every word used inside a caveman line is listed here.
@@ -501,6 +670,14 @@ public class CavemanAssembly extends CustomAssembly{
             {"AWAY",    "rock0 BE rock1 TAKE AWAY rock2"},
             {"SMALLER", "rock0 BE rock1 SMALLER rock2?"},
             {"LEFTOVER","rock0 BE rock1 LEFTOVER 15"},
+            {"SHARE",   "rock0 BE rock1 SHARE 10"},
+            {"KEEP",    "rock0 BE rock1 KEEP 15"},
+            {"GLUE",    "rock0 BE rock1 GLUE 16"},
+            {"FLIP",    "rock0 BE rock1 FLIP 1"},
+            {"GROW",    "rock0 BE rock1 GROW 4"},
+            {"SHRINK",  "rock0 BE rock1 SHRINK 4"},
+            {"HALVE",   "rock0 BE rock1 HALVE 1"},
+            {"UNDER",   "GUESS rock0 UNDER 100"},
             {"?",       "rock0 BE rock1 SMALLER rock2 ?"},
             {"FROM",    "GRAB rock0 FROM cave(...)"},
             {"IN",      "STASH rock0 IN cave(...)"},
